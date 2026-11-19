@@ -1,0 +1,28 @@
+#compdef poster-embed
+# zsh completion for poster-embed
+
+_poster_embed_providers() {
+  _values -s , 'provider' \
+    'tmdb[TMDB (needs an API key)]' \
+    'imdb[IMDb suggestions]' \
+    'itunes[iTunes Store]' \
+    'auto[all available providers]' \
+    'none[no searching]'
+}
+
+_arguments -s \
+  '(-e --exts)'{-e,--exts}'[video extensions to process]:extensions (comma-separated):(mkv mp4 m4v mkv,mp4,m4v)' \
+  '(-p --poster-dir)'{-p,--poster-dir}'[where posters are kept]:poster directory:_files -/' \
+  '(-r --recursive)'{-r,--recursive}'[scan subdirectories too]' \
+  '(-k --tmdb-key)'{-k,--tmdb-key}'[TMDB API key or read access token]:key: ' \
+  '--provider[poster sources, in order]:providers:_poster_embed_providers' \
+  '(-m --min-size)'{-m,--min-size}'[ignore files smaller than this many MB]:size (MB): ' \
+  '(-f --force)'{-f,--force}'[replace embedded covers without asking]' \
+  '(-y --yes)'{-y,--yes}'[non-interactive: never prompt]' \
+  '--no-ffmpeg[never remux MP4/M4V files]' \
+  '--clean[delete poster files after embedding]' \
+  '--print-names[only show the parsed titles and years]' \
+  '--reset-all[remove all embedded images from every MKV, then exit]' \
+  '(- *)'{-V,--version}'[print the version]' \
+  '(- *)'{-h,--help}'[show help]' \
+  '1:directory:_files -/'

@@ -1,0 +1,1165 @@
+#!/usr/bin/env bash
+#
+# poster-embed — find movie posters and embed them as cover art in video files.
+#
+# How it works:
+#   1. Scans a directory for video files and guesses "Title (Year)" from each
+#      filename.  Guesses are written to <dir>/posters/titles.tsv — fix wrong
+#      ones there (poster-embed pauses so you can).
+#   2. Searches for a poster, in order:
+#        TMDB          (best matching; needs an API key, see below)
+#        IMDb suggest  (no key needed)
+#        iTunes Store  (no key needed)
+#      If several matches are found you get to pick; if nothing is found you
+#      are asked to paste a poster URL (or a local file path).
+#   3. Downloads every poster into <dir>/posters/, then pauses so you can
+#      DELETE any mismatches — or drop in your own files, named
+#      "<Title> (<Year>).jpg".
+#   4. Embeds the survivors as cover art (tagged "poster-embed Cover Image"):
+#        .mkv       : mkvpropedit --add-attachment     (in place, no remux)
+#        .mp4/.m4v  : ffmpeg remux (lossless stream copy + attached_pic)
+#      Files that already carry a poster-embed cover are skipped.  Files with
+#      a cover from elsewhere ask before replacing it  (Y/n/yall).
+#      .webm files are skipped: WebM does not allow attachments.
+#
+# Usage: poster-embed [options] [directory]          (default directory: .)
+#   -e, --exts LIST     video extensions to process (default: mkv,mp4,m4v)
+#   -p, --poster-dir D  where posters are kept      (default: <dir>/posters)
+#   -r, --recursive     scan subdirectories too
+#   -k, --tmdb-key KEY  TMDB v3 API key or v4 read access token
+#       --provider LIST comma-separated: tmdb,imdb,itunes  (default: auto =
+#                       all of them, minus tmdb when no key is available)
+#   -m, --min-size MB   ignore files smaller than this (default: 10; 0 = off)
+#   -f, --force         replace embedded covers without asking (poster-embed
+#                       covers included)
+#   -y, --yes           non-interactive: never prompt, skip what isn't found,
+#                       only accept search hits whose title matches, replace
+#                       foreign covers (the prompt's default)
+#       --no-ffmpeg     never remux MP4/M4V files (skip them instead)
+#       --clean         delete poster files after they were embedded
+#       --print-names   only show the parsed titles/years, then exit
+#       --reset-all     remove ALL embedded images from every .mkv in the
+#                       directory (asks per file: N/y/yall; -y = yes to all),
+#                       then exit
+#   -V, --version       print the version
+#   -h, --help          show this help
+#
+# TMDB key: taken from -k, else $TMDB_API_KEY, else the first line of
+#   ${XDG_CONFIG_HOME:-~/.config}/poster-embed/api_key.  If none is found
+#   you are asked for one (Enter skips) and it is saved there.
+#
+# Without a terminal (cron, pipes) and without -y, MP4s are never remuxed and
+# existing covers are never replaced.
+#
+# Examples:
+#   poster-embed                                  # this directory
+#   poster-embed -r ~/movies                      # recurse
+#   poster-embed --print-names ~/movies           # check name parsing
+#   poster-embed --provider imdb,itunes -y .      # no TMDB, no questions
+#
+# Dependencies:  bash >= 4.4, curl, jq, coreutils, findutils, grep, sed, awk
+#                mkvpropedit + mkvmerge (mkvtoolnix)  for .mkv
+#                ffmpeg + ffprobe                     for .mp4 / .m4v
+#
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Harshit Tomar
+# https://github.com/code-IM-perfect/poster-embed
+
+set -u
+
+# ----------------------------------------------------------------- constants
+VERSION="0.1.0"
+UA="poster-embed/$VERSION (+https://github.com/code-IM-perfect/poster-embed)"
+TMDB_SEARCH_URL="https://api.themoviedb.org/3/search/movie"
+TMDB_AUTH_URL="https://api.themoviedb.org/3/authentication"
+TMDB_IMG_BASE="https://image.tmdb.org/t/p/original"
+ITUNES_SEARCH_URL="https://itunes.apple.com/search"
+IMDB_SUGGEST_URL="https://v3.sg.media-imdb.com/suggestion"
+MAX_CANDIDATES=5     # search hits offered when picking interactively
+MIN_SCORE=3          # minimum title/year match score to accept a result
+COVER_DESC="poster-embed Cover Image"   # marks covers this tool embedded
+CONFIG_DIR="${XDG_CONFIG_HOME:-${HOME:-}/.config}/poster-embed"
+KEY_FILE="$CONFIG_DIR/api_key"
+
+# ------------------------------------------------------------------- output
+# stdout and stderr are coloured independently, each only when it's a terminal
+if [ -t 1 ]; then
+  C_G=$'\e[32m'; C_B=$'\e[1m'; C_0=$'\e[0m'
+else
+  C_G=''; C_B=''; C_0=''
+fi
+if [ -t 2 ]; then
+  E_Y=$'\e[33m'; E_R=$'\e[31m'; E_0=$'\e[0m'
+else
+  E_Y=''; E_R=''; E_0=''
+fi
+say()  { printf '%s\n' "${C_B}::${C_0} $*"; }
+ok()   { printf '%s\n' "${C_G} ✓${C_0} $*"; }
+warn() { printf '%s\n' "${E_Y} !${E_0} $*" >&2; }
+err()  { printf '%s\n' "${E_R} ✗${E_0} $*" >&2; }
+die()  { err "$*"; exit 1; }
+have() { command -v "$1" >/dev/null 2>&1; }
+lc()   { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
+
+# ------------------------------------------------------------------ options
+DIR="."
+EXT_LIST="mkv,mp4,m4v"
+POSTER_DIR=""
+RECURSE=0
+TMDB_KEY=""          # -k; falls back to $TMDB_API_KEY, then $KEY_FILE
+PROVIDER="auto"
+MIN_SIZE_MB=10
+FORCE=0
+ASSUME_YES=0
+USE_FFMPEG=1
+CLEAN=0
+PRINT_NAMES=0
+RESET_ALL=0
+
+# the help text is the comment block at the top of this file, up to the
+# "# Dependencies" line.  BASH_SOURCE, not $0: wrappers (e.g. Nix) change $0.
+usage() {
+  sed -n '3,/^# Dependencies/p' "${BASH_SOURCE[0]}" | sed -e 's/^# \{0,1\}//' -e '$d'
+  exit "${1:-0}"
+}
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -e|--exts)       [ $# -ge 2 ] || die "$1 needs a value"; EXT_LIST="$2"; shift 2 ;;
+    -p|--poster-dir) [ $# -ge 2 ] || die "$1 needs a value"; POSTER_DIR="$2"; shift 2 ;;
+    -r|--recursive)  RECURSE=1; shift ;;
+    -k|--tmdb-key)   [ $# -ge 2 ] || die "$1 needs a value"; TMDB_KEY="$2"; shift 2 ;;
+    --provider)      [ $# -ge 2 ] || die "$1 needs a value"; PROVIDER="$2"; shift 2 ;;
+    -m|--min-size)   [ $# -ge 2 ] || die "$1 needs a value"; MIN_SIZE_MB="$2"; shift 2 ;;
+    -f|--force)      FORCE=1; shift ;;
+    -y|--yes)        ASSUME_YES=1; shift ;;
+    --no-ffmpeg)     USE_FFMPEG=0; shift ;;
+    --clean)         CLEAN=1; shift ;;
+    --print-names)   PRINT_NAMES=1; shift ;;
+    --reset-all)     RESET_ALL=1; shift ;;
+    -V|--version)    printf 'poster-embed %s\n' "$VERSION"; exit 0 ;;
+    -h|--help)       usage 0 ;;
+    -*)              die "unknown option: $1 (try --help)" ;;
+    *)               DIR="$1"; shift ;;
+  esac
+done
+
+# ------------------------------------------------------------------ prompts
+# A prompt is shown when the script may ask questions (a terminal exists and
+# --yes was not given).  ask() reads from /dev/tty when available so that it
+# works even if stdin is redirected.
+interactive() {
+  [ "$ASSUME_YES" -eq 0 ] || return 1
+  [ -t 0 ] && return 0
+  # a prompt is still possible via /dev/tty when stdin is redirected, but only
+  # if a controlling terminal actually exists
+  ( : </dev/tty ) 2>/dev/null
+}
+
+ask() {  # ask PROMPT [DEFAULT]  → answer on stdout
+  local prompt="$1" def="${2-}" ans=""
+  [ -n "$def" ] && prompt="$prompt [$def]"
+  if [ -e /dev/tty ]; then
+    read -r -e -p "$prompt: " ans </dev/tty || true
+  else
+    read -r -p "$prompt: " ans || true
+  fi
+  printf '%s' "${ans:-$def}"
+}
+
+# ask_yna PROMPT DEFAULT(y|n) → prints y, n or all.  The default is shown in
+# capitals ("Y/n/yall" or "N/y/yall") and taken on a bare Enter.
+ask_yna() {
+  local prompt="$1" def="$2" opts ans
+  if [ "$def" = y ]; then opts="Y/n/yall"; else opts="N/y/yall"; fi
+  while :; do
+    ans="$(lc "$(ask "$prompt ($opts)")")"
+    case "$ans" in
+      '')               printf '%s' "$def"; return 0 ;;
+      y|yes)            printf y;   return 0 ;;
+      n|no)             printf n;   return 0 ;;
+      yall|ya|a|all)    printf all; return 0 ;;
+      *)                warn "please answer y, n or yall" ;;
+    esac
+  done
+}
+
+# ----------------------------------------------------------- name guessing
+# lowercase, letters and digits only — used to compare titles loosely
+norm() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | tr -cd '[:alnum:]'; }
+
+# Release-name junk comes in two kinds:
+#   strong — never part of a real title (resolutions, codecs, sources...)
+#   weak   — ordinary words/letters that are junk only after the year
+#            ("Mad Max", "Malcolm X", "Johnny English", "Rocky 2", "Final Cut")
+is_strong_token() {
+  local t; t="$(lc "$1")"
+  case "$t" in
+    uhd|4k|8k|10bit|8bit|12bit|sdr|hdr|hdr10|hdr10+|\
+    bluray|blu-ray|brrip|bdrip|bd25|bd50|webrip|web-dl|webdl|hdtv|pdtv|\
+    dvdrip|dvdscr|hdrip|camrip|telesync|remux|\
+    x264|x265|h264|h265|h.264|h.265|hevc|xvid|divx|avc|\
+    aac|ac3|eac3|ddp|dts|truehd|flac|\
+    amzn|dsnp|dsny|atvp|hmax|pcok|pmtp|\
+    upscaled|fanedit|dual-audio|\
+    pahe|gzm|rarbg|ettv|mkvcage|fgt|tbi)
+      return 0 ;;
+  esac
+  [[ "$t" =~ ^[0-9]{3,4}[pi]$ ]]                                 && return 0
+  [[ "$t" =~ ^(x|h)[.-]?26[45] ]]                                && return 0
+  [[ "$t" =~ ^(dd|ddp|dts|aac|ac3|eac3)[0-9.+!~-] ]]             && return 0
+  return 1
+}
+
+is_weak_token() {
+  local t; t="$(lc "$1")"
+  case "$t" in
+    dv|dolby|vision|web|cam|screener|scr|h|x|\
+    dd|atmos|mp3|opus|\
+    nf|netflix|hulu|atv|max|stz|sho|eido|\
+    proper|repack|extended|unrated|remastered|imax|hybrid|\
+    multi|dual|complete|limited|internal|retail|\
+    subs|subbed|dubbed|uncut|uncensored|\
+    directors|director|"director's"|directors-cut|dc|cut|edition|theatrical|\
+    criterion|collectors|special|anniversary|restored|ultimate|final|\
+    hindi|english|tamil|telugu|malayalam|kannada|bengali|punjabi|marathi|gujarati|urdu|\
+    arabic|chinese|japanese|korean|mandarin|cantonese|spanish|french|german|italian|\
+    russian|dutch|portuguese|turkish|polish|swedish|danish|norwegian|finnish|thai|\
+    vietnamese|indonesian|hebrew|persian|farsi|nordic|\
+    psa|evo|hdc|cm|brink|hush)
+      return 0 ;;
+  esac
+  [[ "$t" =~ ^[0-9]$ ]]                                          && return 0
+  return 1
+}
+
+is_release_token() { is_strong_token "$1" || is_weak_token "$1"; }
+
+# FILENAME → PARSED_TITLE, PARSED_YEAR
+# Splits on dots/underscores, finds "TITLE YEAR <release junk>", e.g.
+#   0.5.mm.2014.720p.AMZN.WEB-DL.DD+5.1.H.264-Fxe  →  "0.5 mm", 2014
+parse_name() {
+  local stem idx i tok nxt maxyear
+  stem="$(basename -- "$1")"
+  stem="${stem%.*}"
+  # dots separate words, but keep decimal points ("0.5 mm", "3.10 to Yuma") —
+  # a dot between two short numbers survives unless the right side looks like
+  # a year ("9.2009" → "9 2009").
+  stem="$(printf '%s' "$stem" | sed -E 's/(^|[^0-9])([0-9]{1,2})\.([0-9]{1,2})([^0-9]|$)/\1\2DOTMARK\3\4/g')"
+  stem="${stem//./ }"
+  stem="${stem//DOTMARK/.}"
+  stem="${stem//_/ }"
+  stem="$(printf '%s' "$stem" | tr '()[]{}<>' '      ')"
+  local -a toks=()
+  read -r -a toks <<<"$stem"
+
+  maxyear=$(( $(date +%Y) + 2 ))
+  idx=-1
+  for i in "${!toks[@]}"; do
+    tok="${toks[i]}"
+    if [[ "$tok" =~ ^(19|20)[0-9]{2}$ ]] && (( tok >= 1920 && tok <= maxyear )); then
+      nxt="${toks[i+1]-}"
+      if [ -z "$nxt" ] || is_release_token "$nxt"; then idx=$i; break; fi
+    fi
+  done
+
+  if [ "$idx" -gt 0 ]; then
+    PARSED_YEAR="${toks[idx]}"
+    PARSED_TITLE="${toks[*]:0:idx}"
+  else
+    # no year (or the "year" is the whole title, e.g. "2012.1080p"):
+    # cut at the first strong release token — weak ones could be title words
+    PARSED_YEAR=""
+    local cut=${#toks[@]}
+    for i in "${!toks[@]}"; do
+      [ "$i" -gt 0 ] || continue
+      if is_strong_token "${toks[i]}"; then cut=$i; break; fi
+    done
+    PARSED_TITLE="${toks[*]:0:cut}"
+  fi
+  [ -n "$PARSED_TITLE" ] || PARSED_TITLE="$stem"
+  PARSED_TITLE="${PARSED_TITLE% }"
+  PARSED_TITLE="${PARSED_TITLE# }"
+}
+
+# TITLE YEAR → filesystem-safe stem for the poster file
+poster_stem() {
+  local s="$1" y="$2"
+  [ -n "$y" ] && s="$s ($y)"
+  s="${s//\//-}"
+  s="$(printf '%s' "$s" | tr -s '[:space:]' ' ' | sed -e 's/^ //' -e 's/ $//' -e 's/^\.*//' -e 's/\.*$//')"
+  [ -n "$s" ] || s="poster"
+  printf '%s' "$s"
+}
+
+# ------------------------------------------------------------- image tools
+# magic-byte sniff: prints the extension of the image, fails if not an image
+sniff_image() {
+  local b
+  b="$(head -c 16 -- "$1" | od -An -tx1 | tr -d ' \n')" || return 1
+  case "$b" in
+    ffd8ff*)                       printf jpg  ;;
+    89504e47*)                     printf png  ;;
+    4749463[78]*)                  printf gif  ;;
+    52494646????????57454250*)     printf webp ;;
+    424d*)                         printf bmp  ;;
+    49492a00*|4d4d002a*)           printf tiff ;;
+    *) return 1 ;;
+  esac
+  return 0
+}
+
+mime_for() {
+  case "$1" in
+    jpg|jpeg) printf 'image/jpeg' ;;
+    png)      printf 'image/png'  ;;
+    webp)     printf 'image/webp' ;;
+    gif)      printf 'image/gif'  ;;
+    bmp)      printf 'image/bmp'  ;;
+    tiff|tif) printf 'image/tiff' ;;
+    *)        printf 'application/octet-stream' ;;
+  esac
+}
+
+looks_like_url_or_file() {
+  case "$1" in
+    http://*|https://*) return 0 ;;
+  esac
+  [ -f "$1" ]
+}
+
+# URL STEM → destination path (or failure)
+download_poster() {
+  local url="$1" stem="$2" tmp="$POSTER_DIR/.dl.tmp" t real ok=0 dest
+  local -a tries=("$url")
+  case "$url" in
+    *mzstatic.com/*)  # iTunes art: try smaller sizes if the big one 404s
+      tries+=("$(printf '%s' "$url" | sed -E 's/[0-9]+x[0-9]+bb/600x900bb/')" \
+              "$(printf '%s' "$url" | sed -E 's/[0-9]+x[0-9]+bb/100x100bb/')") ;;
+  esac
+  for t in "${tries[@]}"; do
+    rm -f -- "$tmp"
+    if curl -fsSL --connect-timeout 15 --retry 2 --max-time 90 -A "$UA" -o "$tmp" "$t" 2>/dev/null; then
+      if real="$(sniff_image "$tmp")"; then ok=1; break; fi
+    fi
+  done
+  [ "$ok" -eq 1 ] || { rm -f -- "$tmp"; return 1; }
+  dest="$POSTER_DIR/$stem.$real"
+  mv -f -- "$tmp" "$dest" || return 1
+  printf '%s' "$dest"
+}
+
+# URL-OR-LOCAL-PATH STEM → destination path
+acquire_poster() {
+  local src="$1" stem="$2" real dest
+  if [ -f "$src" ]; then
+    real="$(sniff_image "$src")" || { warn "not an image file: $src"; return 1; }
+    dest="$POSTER_DIR/$stem.$real"
+    cp -f -- "$src" "$dest" || return 1
+    printf '%s' "$dest"
+  else
+    download_poster "$src" "$stem"
+  fi
+}
+
+# first poster file matching the stem whose content really is an image
+# (a stray "Title (2010).nfo" or half-finished download is ignored)
+first_existing_poster() {
+  local stem="$1" p
+  for p in "$POSTER_DIR/$stem".*; do
+    [ -f "$p" ] || continue
+    case "${p##*.}" in tsv|tmp|part|download) continue ;; esac
+    sniff_image "$p" >/dev/null || continue
+    printf '%s' "$p"
+    return 0
+  done
+  return 1
+}
+
+# ------------------------------------------------------------ searching
+# stdin: "name\x1fdate\x1furl" lines (\x1f, not TAB: read collapses empty TAB fields); sets CANDS[] = "score|name|date|url"
+# ranked by how well name/year match, deduped, top N only.
+rank_candidates() {
+  local nt="$1" year="$2" name date url score nn d
+  local -a scored=()
+  while IFS=$'\x1f' read -r name date url; do
+    [ -n "$url" ] || continue
+    name="${name//|/·}"
+    score=0
+    nn="$(norm "$name")"
+    if [ -n "$nt" ] && [ "$nn" = "$nt" ]; then score=4
+    elif [ -n "$nt" ] && [[ "$nn" == *"$nt"* ]]; then score=2
+    fi
+    # with --yes nobody reviews the pick, so a year-only match isn't enough
+    [ "$ASSUME_YES" -eq 1 ] && [ "$score" -eq 0 ] && continue
+    if [[ "$year" =~ ^[0-9]{4}$ ]] && [[ "$date" =~ ^[0-9]{4} ]]; then
+      d=$(( 10#${date:0:4} - 10#$year ))
+      [ "$d" -lt 0 ] && d=$(( -d ))
+      if [ "$d" -eq 0 ]; then score=$((score + 3))
+      elif [ "$d" -le 1 ]; then score=$((score + 1))
+      fi
+    fi
+    [ "$score" -ge "$MIN_SCORE" ] && scored+=("$(printf '%03d' "$score")|$name|$date|$url")
+  done
+  CANDS=()
+  [ ${#scored[@]} -gt 0 ] || return 0
+  mapfile -t CANDS < <(printf '%s\n' "${scored[@]}" | sort -rn | awk -F'|' '!seen[$4]++' | head -"$MAX_CANDIDATES")
+}
+
+cand_field() {  # cand_field N "score|name|date|url" — N: 1 name, 2 date, 3 url
+  local line="${2#*|}"
+  case "$1" in
+    1) printf '%s' "${line%%|*}" ;;
+    2) line="${line#*|}"; printf '%s' "${line%%|*}" ;;
+    3) printf '%s' "${line##*|}" ;;
+  esac
+}
+
+search_tmdb() {  # TITLE YEAR → CANDS
+  CANDS=()
+  local title="$1" year="$2" resp n
+  local -a hdr=() keyarg=() ya=()
+  if [[ "$TMDB_KEY" == ey* ]]; then
+    hdr=(-H "Authorization: Bearer $TMDB_KEY")      # v4 read-access token
+  else
+    keyarg=(--data-urlencode "api_key=$TMDB_KEY")   # v3 api key
+  fi
+  [ -n "$year" ] && ya=(--data-urlencode "year=$year")
+  resp="$(curl -fsSG --connect-timeout 15 --max-time 30 -A "$UA" "${hdr[@]}" "$TMDB_SEARCH_URL" \
+            --data-urlencode "query=$title" --data-urlencode "include_adult=false" \
+            "${keyarg[@]}" "${ya[@]}")" \
+    || { warn "  TMDB: request failed (wrong key?)"; return 1; }
+  n="$(printf '%s' "$resp" | jq -r '.results | length' 2>/dev/null)"
+  if [ "${n:-0}" = "0" ] && [ -n "$year" ]; then
+    # release names often carry a re-release year — retry without the filter
+    resp="$(curl -fsSG --connect-timeout 15 --max-time 30 -A "$UA" "${hdr[@]}" "$TMDB_SEARCH_URL" \
+              --data-urlencode "query=$title" --data-urlencode "include_adult=false" \
+              "${keyarg[@]}")" \
+      || { warn "  TMDB: request failed"; return 1; }
+  fi
+  rank_candidates "$(norm "$title")" "$year" < <(
+    printf '%s' "$resp" | jq -r --arg img "$TMDB_IMG_BASE" '
+      .results[]?
+      | select(.poster_path)
+      | [ (.title // .original_title // ""),
+          (.release_date // ""),
+          ($img + .poster_path) ]
+      | map(tostring | gsub("[\r\n\u001f]"; " ")) | join("\u001f")' 2>/dev/null)
+  [ ${#CANDS[@]} -gt 0 ] && say "  TMDB: ${#CANDS[@]} match(es)"
+  return 0
+}
+
+search_imdb() {  # TITLE YEAR → CANDS  (keyless)
+  CANDS=()
+  local title="$1" year="$2" enc dirch resp
+  enc="$(jq -rn --arg t "$title" '$t | @uri')"
+  dirch="$(printf '%s' "${title:0:1}" | tr '[:upper:]' '[:lower:]')"
+  [[ "$dirch" =~ ^[a-z0-9]$ ]] || dirch="_"
+  resp="$(curl -fsSL --connect-timeout 15 --max-time 30 -A "$UA" "$IMDB_SUGGEST_URL/$dirch/$enc.json")" \
+    || { warn "  IMDb: request failed"; return 1; }
+  rank_candidates "$(norm "$title")" "$year" < <(
+    printf '%s' "$resp" | jq -r '
+      .d[]?
+      | select(.i.imageUrl)
+      # qid is camelCase ("movie", "tvMovie", "video", "tvSpecial", "short",
+      # "tvShort", "tvSeries", "videoGame", "musicVideo", ...) → match
+      # case-insensitively; q is the human form ("feature", "TV movie")
+      | select(((.qid // .q // "")) | test("movie|short|feature|video|special"; "i"))
+      | select(((.qid // .q // "")) | test("series|episode|game|podcast|music"; "i") | not)
+      | [ (.l // ""),
+          ((.y // "") | tostring),
+          (.i.imageUrl | sub("\\._V1_[^/]*\\.jpg$"; "._V1_.jpg")) ]
+      | map(tostring | gsub("[\r\n\u001f]"; " ")) | join("\u001f")' 2>/dev/null)
+  [ ${#CANDS[@]} -gt 0 ] && say "  IMDb: ${#CANDS[@]} match(es)"
+  return 0
+}
+
+search_itunes() {  # TITLE YEAR → CANDS  (keyless)
+  CANDS=()
+  local title="$1" year="$2" resp
+  resp="$(curl -fsSG --connect-timeout 15 --max-time 30 -A "$UA" "$ITUNES_SEARCH_URL" \
+            --data-urlencode "term=$title" \
+            --data-urlencode "media=movie" \
+            --data-urlencode "entity=movie" \
+            --data-urlencode "limit=25")" \
+    || { warn "  iTunes: request failed"; return 1; }
+  rank_candidates "$(norm "$title")" "$year" < <(
+    printf '%s' "$resp" | jq -r '
+      .results[]?
+      | select(.artworkUrl100)
+      | [ (.trackName // ""),
+          (.releaseDate // ""),
+          (.artworkUrl100 | sub("100x100bb"; "1000x1500bb")) ]
+      | map(tostring | gsub("[\r\n\u001f]"; " ")) | join("\u001f")' 2>/dev/null)
+  [ ${#CANDS[@]} -gt 0 ] && say "  iTunes: ${#CANDS[@]} match(es)"
+  return 0
+}
+
+# Sets FOUND_URL after letting the user pick when there is a choice.
+choose_candidate() {  # SRC TITLE
+  local src="$1" title="$2" i=1 c pick
+  FOUND_URL=""
+  if [ ${#CANDS[@]} -eq 1 ] || ! interactive; then
+    FOUND_URL="$(cand_field 3 "${CANDS[0]}")"
+    say "  [$src] → $(cand_field 1 "${CANDS[0]}")  ($(cand_field 2 "${CANDS[0]}"))"
+    return 0
+  fi
+  for c in "${CANDS[@]}"; do
+    printf '     %d) %s   (%s)\n' "$i" "$(cand_field 1 "$c")" "$(cand_field 2 "$c")"
+    i=$((i + 1))
+  done
+  pick="$(ask "  which poster for '$title'" 1)"
+  [[ "$pick" =~ ^[0-9]+$ ]] || pick=1
+  { [ "$pick" -lt 1 ] || [ "$pick" -gt "${#CANDS[@]}" ]; } && pick=1
+  FOUND_URL="$(cand_field 3 "${CANDS[pick-1]}")"
+  return 0
+}
+
+# ------------------------------------------------------------- embedding
+# Return codes of the embedders:
+#   0 = embedded            1 = failed
+#   2 = already has a poster-embed cover
+#   3 = declined/unavailable (mp4 remux)
+#   4 = has a foreign cover and the user chose to keep it
+
+REPLACE_ALL=0     # set by answering "yall" to the replace prompt
+MP4_TMP=""        # in-progress remux output, removed if we're interrupted
+COVER_TMP=""      # temporary marked JPEG for MP4 covers
+COPYBACK_TMP=""   # set while a remux is copied back over a hard-linked file
+
+# FILE N_IMAGES → 0 = replace the existing cover(s), 1 = keep them
+decide_replace() {
+  local base; base="$(basename -- "$1")"
+  [ "$FORCE" -eq 1 ]       && return 0
+  [ "$REPLACE_ALL" -eq 1 ] && return 0
+  [ "$ASSUME_YES" -eq 1 ]  && return 0   # -y takes the prompt's default (Y)
+  interactive              || return 1   # no terminal: never replace silently
+  case "$(ask_yna "  $base already has $2 embedded image(s) not from poster-embed — remove them and embed the new cover?" y)" in
+    y)   return 0 ;;
+    all) REPLACE_ALL=1; return 0 ;;
+    *)   return 1 ;;
+  esac
+}
+
+# FILE → "id\x1fdescription\x1ffile name" (\x1f-separated) for every image attachment.
+# Fails if mkvmerge can't read the file.
+mkv_images() {
+  local json rc=0
+  json="$(mkvmerge -J "$1" 2>/dev/null)" || rc=$?
+  { [ "$rc" -le 1 ] && [ -n "$json" ]; } || return 1   # 1 = warnings only
+  printf '%s' "$json" | jq -r '
+    .attachments[]?
+    | select(((.content_type // "") | test("^image/"; "i"))
+             or ((.file_name // "") | test("\\.(jpe?g|png|webp|gif|bmp|tiff?)$"; "i")))
+    | [(.id | tostring), (.description // ""), (.file_name // "")]
+    | map(tostring | gsub("[\r\n\u001f]"; " ")) | join("\u001f")'
+}
+
+embed_mkv() {  # FILE POSTER
+  local file="$1" poster="$2" ext name list aid adesc aname n_img=0 has_ours=0
+  local -a del=()
+  ext="$(sniff_image "$poster")" || { err "not an image file: $poster"; return 1; }
+  name="cover.$ext"
+
+  list="$(mkv_images "$file")" || { err "mkvmerge could not read $(basename -- "$file")"; return 1; }
+  while IFS=$'\x1f' read -r aid adesc aname; do
+    [ -n "$aid" ] || continue
+    n_img=$((n_img + 1))
+    del+=(--delete-attachment "$aid")
+    [ "$adesc" = "$COVER_DESC" ] && has_ours=1
+  done <<<"$list"
+
+  if [ "$has_ours" -eq 1 ] && [ "$FORCE" -ne 1 ]; then return 2; fi
+  if [ "$n_img" -gt 0 ] && [ "$has_ours" -eq 0 ]; then
+    decide_replace "$file" "$n_img" || return 4
+  fi
+
+  # deletions and the new attachment in one call: either all of it happens or
+  # mkvpropedit reports an error (attachment IDs are resolved up front)
+  mkvpropedit "$file" "${del[@]}" \
+    --attachment-name "$name" \
+    --attachment-mime-type "$(mime_for "$ext")" \
+    --attachment-description "$COVER_DESC" \
+    --add-attachment "$poster" >/dev/null \
+    || { err "mkvpropedit failed on $(basename -- "$file")"; return 1; }
+  return 0
+}
+
+# MP4 cover art is an iTunes "covr" atom: stream titles and descriptions are
+# not stored with it.  So the marker goes inside the image: every MP4 cover is
+# a JPEG that carries COVER_DESC in a JPEG comment segment (FF FE).
+make_marked_jpeg() {  # POSTER OUT
+  local src="$1" out="$2" body="$2.body" len
+  if [ "$(sniff_image "$src")" = jpg ]; then
+    cp -f -- "$src" "$body" || return 1
+  else
+    # png/webp/gif/bmp/tiff → jpeg (mp4 players handle jpeg covers best)
+    ffmpeg -v error -y -i "$src" -frames:v 1 -c:v mjpeg -q:v 2 -f image2 "$body" </dev/null \
+      || { rm -f -- "$body"; return 1; }
+  fi
+  len=$(( ${#COVER_DESC} + 2 ))
+  {
+    printf '\xff\xd8\xff\xfe'
+    printf '%b' "\\x$(printf '%02x' $(( len >> 8 )))\\x$(printf '%02x' $(( len & 255 )))"
+    printf '%s' "$COVER_DESC"
+    tail -c +3 -- "$body"          # the original JPEG minus its SOI marker
+  } >"$out" || { rm -f -- "$body" "$out"; return 1; }
+  rm -f -- "$body"
+}
+
+mp4_cover_is_ours() {  # FILE STREAM_INDEX
+  ffmpeg -v error -i "$1" -map "0:$2" -c copy -frames:v 1 -f image2pipe - </dev/null 2>/dev/null \
+    | grep -qaF -- "$COVER_DESC"
+}
+
+# Put NEW in place of ORIG, keeping ORIG's mtime, permissions, ownership and —
+# for hard-linked files — its inode, so every link sees the new content.
+replace_preserving() {  # ORIG NEW
+  local orig="$1" new="$2" mtime links
+  mtime="$(stat -c '%y' -- "$orig")"
+  links="$(stat -c '%h' -- "$orig")"
+  if [ "${links:-1}" -gt 1 ]; then
+    # from here on NEW is the only complete copy: don't let the exit trap
+    # delete it if we're interrupted mid-copy
+    MP4_TMP=""; COPYBACK_TMP="$new"
+    if ! cp -- "$new" "$orig"; then
+      err "writing $(basename -- "$orig") failed — the complete remux is kept at: $new"
+      COPYBACK_TMP=""
+      return 1
+    fi
+    COPYBACK_TMP=""
+    rm -f -- "$new"
+  else
+    chmod --reference="$orig" -- "$new" 2>/dev/null
+    chown --reference="$orig" -- "$new" 2>/dev/null   # works only as owner/root
+    mv -f -- "$new" "$orig" || return 1
+    MP4_TMP=""
+  fi
+  touch -d "$mtime" -- "$orig" 2>/dev/null || warn "could not restore the modification time of $(basename -- "$orig")"
+  return 0
+}
+
+embed_mp4() {  # FILE POSTER — lossless remux with ffmpeg
+  local file="$1" poster="$2" base probe line idx has_ours=0
+  base="$(basename -- "$file")"
+  local tmp="${file%.*}.poster-embed.$$.mp4"
+  probe="$(ffprobe -v error -show_streams -of json "$file" 2>/dev/null)" \
+    || { err "ffprobe failed on $base"; return 1; }
+  local -a covers=()
+  while IFS= read -r idx; do
+    [ -n "$idx" ] || continue
+    covers+=("$idx")
+    mp4_cover_is_ours "$file" "$idx" && has_ours=1
+  done < <(printf '%s' "$probe" | jq -r '.streams[]? | select(.disposition.attached_pic == 1) | .index' 2>/dev/null)
+
+  if [ "$has_ours" -eq 1 ] && [ "$FORCE" -ne 1 ]; then return 2; fi
+  if [ ${#covers[@]} -gt 0 ] && [ "$has_ours" -eq 0 ]; then
+    decide_replace "$file" "${#covers[@]}" || return 4
+  fi
+
+  local need_kb have_kb
+  need_kb=$(( ($(stat -c%s -- "$file") + 1048575) / 1024 + 10240 ))
+  have_kb="$(df -P -- "$file" | awk 'NR==2{print $4}')"
+  if [ -n "$have_kb" ] && [ "$have_kb" -lt "$need_kb" ]; then
+    err "not enough free space to remux $base (need ~${need_kb} KB)"
+    return 1
+  fi
+
+  COVER_TMP="$POSTER_DIR/.cover.$$.jpg"
+  make_marked_jpeg "$poster" "$COVER_TMP" \
+    || { err "could not prepare the cover image for $base"; rm -f -- "$COVER_TMP"; COVER_TMP=""; return 1; }
+
+  # -dn / -ignore_unknown: drop data streams (timecode etc.) and streams ffmpeg
+  # doesn't understand — MP4 can't take them back and the remux would fail
+  local -a args=(-map 0 -map 1 -dn -ignore_unknown)
+  local c
+  for c in "${covers[@]}"; do args+=(-map "-0:$c"); done
+
+  local vcount vidx
+  vcount="$(printf '%s' "$probe" | jq '[.streams[]? | select(.codec_type == "video")] | length' 2>/dev/null)"
+  vcount="${vcount:-1}"
+  vidx=$(( vcount - ${#covers[@]} ))   # 0-based index the cover will get
+  args+=(-c copy -disposition:v:"$vidx" attached_pic)
+
+  say "  remuxing $base (stream copy, no re-encode)..."
+  MP4_TMP="$tmp"
+  if ! ffmpeg -y -hide_banner -loglevel error -i "$file" -i "$COVER_TMP" \
+       "${args[@]}" -f mp4 "$tmp" </dev/null; then
+    rm -f -- "$tmp" "$COVER_TMP"; MP4_TMP=""; COVER_TMP=""
+    err "ffmpeg failed on $base"
+    return 1
+  fi
+  rm -f -- "$COVER_TMP"; COVER_TMP=""
+  if ! replace_preserving "$file" "$tmp"; then
+    [ -n "$MP4_TMP" ] && rm -f -- "$MP4_TMP"
+    MP4_TMP=""
+    return 1
+  fi
+  return 0
+}
+
+MP4_DECISION=""
+embed_mp4_flow() {  # FILE POSTER
+  if [ "$USE_FFMPEG" -ne 1 ]; then return 3; fi
+  if ! have ffmpeg || ! have ffprobe; then
+    warn "ffmpeg/ffprobe not found — cannot embed into MP4/M4V"
+    return 3
+  fi
+  if [ -z "$MP4_DECISION" ]; then
+    if [ "$ASSUME_YES" -eq 1 ]; then
+      MP4_DECISION=y
+    elif ! interactive; then
+      MP4_DECISION=n
+      warn "no terminal to ask on — MP4/M4V files are skipped (pass -y to remux them)"
+    else
+      MP4_DECISION="$(lc "$(ask "MP4 files can't be edited in place — remux with ffmpeg (lossless stream copy) to embed covers?" y)")"
+    fi
+  fi
+  case "$MP4_DECISION" in y|yes) ;; *) return 3 ;; esac
+  embed_mp4 "$1" "$2"
+}
+
+# --------------------------------------------------------------- reset-all
+# Remove every embedded image from every MKV in FILES, asking per file.
+reset_all() {
+  local f base list aid adesc aname n_img answer all=0
+  local n_done=0 n_kept=0 n_clean=0 n_fail=0
+  local -a del=() names=()
+  if [ "$ASSUME_YES" -eq 1 ]; then
+    all=1
+  elif ! interactive; then
+    die "--reset-all needs a terminal to confirm on (or -y to remove without asking)"
+  fi
+  for f in "${FILES[@]}"; do
+    case "$(lc "${f##*.}")" in mkv) ;; *) continue ;; esac
+    base="$(basename -- "$f")"
+    if ! list="$(mkv_images "$f")"; then
+      err "$base: mkvmerge could not read it"; n_fail=$((n_fail + 1)); continue
+    fi
+    del=(); names=(); n_img=0
+    while IFS=$'\x1f' read -r aid adesc aname; do
+      [ -n "$aid" ] || continue
+      n_img=$((n_img + 1))
+      del+=(--delete-attachment "$aid")
+      names+=("$aname${adesc:+ ($adesc)}")
+    done <<<"$list"
+    if [ "$n_img" -eq 0 ]; then n_clean=$((n_clean + 1)); continue; fi
+
+    if [ "$all" -eq 0 ]; then
+      say "$base: $n_img embedded image(s):"
+      printf '     - %s\n' "${names[@]}"
+      answer="$(ask_yna "  remove them?" n)"
+      case "$answer" in
+        y)   ;;
+        all) all=1 ;;
+        *)   n_kept=$((n_kept + 1)); continue ;;
+      esac
+    fi
+    if mkvpropedit "$f" "${del[@]}" >/dev/null; then
+      ok "$base: removed $n_img image(s)"; n_done=$((n_done + 1))
+    else
+      err "$base: mkvpropedit failed"; n_fail=$((n_fail + 1))
+    fi
+  done
+  say ""
+  say "reset done: $n_done cleared · $n_kept kept · $n_clean had no images · $n_fail failed"
+  [ "$n_fail" -eq 0 ]
+}
+
+# ================================================================ main ====
+
+# --- sanity checks --------------------------------------------------------
+[ -z "${BASH_VERSINFO:-}" ] && die "this needs bash"
+if [ "${BASH_VERSINFO[0]}" -lt 4 ] || { [ "${BASH_VERSINFO[0]}" -eq 4 ] && [ "${BASH_VERSINFO[1]}" -lt 4 ]; }; then
+  die "bash >= 4.4 required (found ${BASH_VERSINFO[0]}.${BASH_VERSINFO[1]})"
+fi
+have curl || die "curl is required"
+have jq   || die "jq is required"
+[[ "$MIN_SIZE_MB" =~ ^[0-9]+$ ]] || die "--min-size must be a number"
+
+# --- TMDB key: -k, then $TMDB_API_KEY, then $KEY_FILE, then ask ------------
+# TMDB_KEY → HTTP status of a TMDB auth check (200 ok, 401 bad key, 000 offline)
+tmdb_key_status() {
+  local -a auth=()
+  if [[ "$1" == ey* ]]; then
+    auth=(-H "Authorization: Bearer $1")          # v4 read access token
+  else
+    auth=(--data-urlencode "api_key=$1")          # v3 api key
+  fi
+  curl -sS -G -o /dev/null -w '%{http_code}' --connect-timeout 10 --max-time 20 \
+       -A "$UA" "${auth[@]}" "$TMDB_AUTH_URL" 2>/dev/null || true
+}
+
+# ask for a key, check it with TMDB and save it to KEY_FILE (mode 600).
+# Fails if the user skips.
+prompt_for_tmdb_key() {
+  local key code attempts=0
+  say "no TMDB API key found — TMDB gives the best poster matches."
+  say "get a free one at https://www.themoviedb.org/settings/api"
+  say "(the \"API Read Access Token\" and the \"API Key\" both work)"
+  while :; do
+    key="$(ask "  paste your TMDB key (Enter = skip, use IMDb/iTunes only)")"
+    key="$(printf '%s' "$key" | tr -d '[:space:]')"
+    [ -n "$key" ] || return 1
+    code="$(tmdb_key_status "$key")"
+    case "$code" in
+      200) break ;;
+      401)
+        attempts=$((attempts + 1))
+        if [ "$attempts" -ge 3 ]; then warn "TMDB rejected the key 3 times — continuing without TMDB"; return 1; fi
+        warn "TMDB rejected that key — try again" ;;
+      *)
+        warn "could not check the key with TMDB (HTTP ${code:-error}) — saving it anyway"
+        break ;;
+    esac
+  done
+  TMDB_KEY="$key"
+  if ( umask 077 && mkdir -p -- "$CONFIG_DIR" && printf '%s\n' "$key" >"$KEY_FILE" ); then
+    ok "saved to $KEY_FILE"
+  else
+    warn "could not write $KEY_FILE — using the key for this run only"
+  fi
+  return 0
+}
+
+if [ -z "$TMDB_KEY" ] && [ -n "${TMDB_API_KEY:-}" ]; then
+  TMDB_KEY="$TMDB_API_KEY"
+fi
+_key_unreadable=0
+if [ -z "$TMDB_KEY" ] && [ -f "$KEY_FILE" ]; then
+  if [ -r "$KEY_FILE" ]; then
+    # first line that isn't blank or a "#" comment; surrounding whitespace
+    # (including Windows CR line endings) is dropped
+    TMDB_KEY="$(sed -e 's/\r$//' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -- "$KEY_FILE" \
+                | grep -v -e '^$' -e '^#' | head -n 1)"
+    [ -n "$TMDB_KEY" ] || warn "$KEY_FILE is empty"
+    if [ -n "$(find "$KEY_FILE" -perm /077 2>/dev/null)" ]; then
+      warn "$KEY_FILE is readable by other users — consider: chmod 600 '$KEY_FILE'"
+    fi
+  else
+    warn "$KEY_FILE is not readable — TMDB disabled"
+    _key_unreadable=1
+  fi
+fi
+# no key anywhere: ask — but only when TMDB would actually be used
+if [ -z "$TMDB_KEY" ] && [ "$_key_unreadable" -eq 0 ] \
+   && [ "$PRINT_NAMES" -eq 0 ] && [ "$RESET_ALL" -eq 0 ] && interactive; then
+  case ",$(printf '%s' "$PROVIDER" | tr -d '[:space:]')," in
+    ,auto,|*,tmdb,*) prompt_for_tmdb_key || true ;;
+  esac
+fi
+
+# --- provider chain -------------------------------------------------------
+declare -a PROVIDER_LIST=()
+case "$PROVIDER" in
+  auto) if [ -n "$TMDB_KEY" ]; then PROVIDERS="tmdb,imdb,itunes"; else PROVIDERS="imdb,itunes"; fi ;;
+  none) PROVIDERS="" ;;
+  *)    PROVIDERS="$PROVIDER" ;;
+esac
+if [ -n "$PROVIDERS" ]; then
+  IFS=',' read -r -a _pl <<<"$PROVIDERS"
+  for _p in "${_pl[@]}"; do
+    _p="$(printf '%s' "$_p" | tr -d '[:space:]')"
+    [ -n "$_p" ] || continue
+    case "$_p" in
+      tmdb)
+        if [ -z "$TMDB_KEY" ]; then
+          warn "provider 'tmdb' requested but no API key — dropping it (pass -k KEY, set TMDB_API_KEY or put it in $KEY_FILE)"
+          continue
+        fi ;;
+      imdb|itunes) ;;
+      *) die "unknown provider: '$_p' (tmdb | imdb | itunes | none | auto)" ;;
+    esac
+    PROVIDER_LIST+=("$_p")
+  done
+fi
+[ "$RESET_ALL" -eq 0 ] && [[ "$TMDB_KEY" == ey* ]] && say "using TMDB with a v4 read-access token"
+
+# --- collect files --------------------------------------------------------
+# DIR_PREFIX is what goes in front of a relative path: "dir/" normally, but
+# just "/" for the root directory (not "//").
+while [ "${#DIR}" -gt 1 ] && [ "${DIR%/}" != "$DIR" ]; do DIR="${DIR%/}"; done
+[ -d "$DIR" ] || die "not a directory: $DIR"
+if [ "$DIR" = "/" ]; then DIR_PREFIX="/"; else DIR_PREFIX="$DIR/"; fi
+POSTER_DIR="${POSTER_DIR:-${DIR_PREFIX}posters}"
+while [ "${#POSTER_DIR}" -gt 1 ] && [ "${POSTER_DIR%/}" != "$POSTER_DIR" ]; do POSTER_DIR="${POSTER_DIR%/}"; done
+TITLES_FILE="$POSTER_DIR/titles.tsv"
+
+cleanup() {
+  rm -f -- "$POSTER_DIR/.dl.tmp"
+  [ -n "$MP4_TMP" ]   && rm -f -- "$MP4_TMP"
+  [ -n "$COVER_TMP" ] && rm -f -- "$COVER_TMP" "$COVER_TMP.body"
+  if [ -n "$COPYBACK_TMP" ]; then
+    err "interrupted while writing a remuxed file back — it may be incomplete."
+    err "the complete remux is kept at: $COPYBACK_TMP"
+  fi
+}
+trap cleanup EXIT
+trap 'printf "\n"; exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+
+declare -a FIND_EXTS=()
+IFS=', ' read -r -a _exts <<<"$EXT_LIST"
+for _e in "${_exts[@]}"; do
+  _e="$(lc "${_e//./}")"; _e="${_e// /}"
+  [ -n "$_e" ] && FIND_EXTS+=(-o -iname "*.${_e}")
+done
+[ ${#FIND_EXTS[@]} -gt 0 ] || die "no valid extensions in '$EXT_LIST'"
+FIND_EXTS=("${FIND_EXTS[@]:1}")   # drop the leading -o
+
+declare -a FARGS=("$DIR")
+[ "$RECURSE" -eq 0 ] && FARGS+=(-maxdepth 1)
+FARGS+=(-type f)
+[ "$MIN_SIZE_MB" != "0" ] && FARGS+=(-size "+${MIN_SIZE_MB}M")
+# escape glob characters so a poster dir like "Movies [4K]/posters" matches
+# literally; also skip leftovers of an interrupted MP4 remux
+_pd_glob="$(printf '%s' "$POSTER_DIR" | sed 's/[][*?\\]/\\&/g')"
+FARGS+=(! -path "$_pd_glob/*" ! -name '*.poster-embed.*.mp4' \( "${FIND_EXTS[@]}" \) -print0)
+
+declare -a FILES=()
+mapfile -d '' FILES < <(find "${FARGS[@]}" | sort -z)
+
+declare -a _keep=()
+n_webm=0
+for f in "${FILES[@]}"; do
+  b="$(basename -- "$f")"
+  if [ "$(lc "${f##*.}")" = webm ]; then
+    n_webm=$((n_webm + 1))
+    continue
+  fi
+  if [[ "$(lc "$b")" == *sample* ]] && [ "$(stat -c%s -- "$f")" -lt 200000000 ]; then
+    warn "skipping sample file: $b"
+    continue
+  fi
+  _keep+=("$f")
+done
+[ "$n_webm" -gt 0 ] && warn "skipping $n_webm .webm file(s): WebM doesn't allow attachments, a cover would make them invalid"
+FILES=("${_keep[@]}")
+[ ${#FILES[@]} -gt 0 ] || die "no video files found in $DIR (exts: $EXT_LIST)"
+
+need_mkv=0; have_mp4=0
+for f in "${FILES[@]}"; do
+  case "$(lc "${f##*.}")" in
+    mkv)        need_mkv=1 ;;
+    mp4|m4v)    have_mp4=1 ;;
+  esac
+done
+if [ "$need_mkv" -eq 1 ] && { ! have mkvpropedit || ! have mkvmerge; }; then
+  die "mkvpropedit and mkvmerge (mkvtoolnix) are required for .mkv files"
+fi
+
+if [ "$RESET_ALL" -eq 1 ]; then
+  [ "$need_mkv" -eq 1 ] || die "no .mkv files found in $DIR"
+  reset_all
+  exit $?
+fi
+
+if [ "$have_mp4" -eq 1 ] && [ "$USE_FFMPEG" -eq 1 ] && { ! have ffmpeg || ! have ffprobe; }; then
+  warn "ffmpeg/ffprobe missing — .mp4/.m4v files will be skipped"
+fi
+
+mkdir -p -- "$POSTER_DIR" || die "cannot create poster dir: $POSTER_DIR"
+say "found ${#FILES[@]} video file(s) in $DIR"
+
+# --- parsed names / titles.tsv ---------------------------------------------
+declare -A T_TITLE=() T_YEAR=()
+
+load_titles() {
+  T_TITLE=(); T_YEAR=()
+  [ -f "$TITLES_FILE" ] || return 0
+  local rel title year f
+  while IFS=$'\t' read -r rel title year; do
+    # the file is column-padded for humans — trim that padding off
+    rel="$(printf '%s' "$rel" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+    case "$rel" in ''|'#'*) continue ;; esac
+    f="$DIR_PREFIX$rel"
+    T_TITLE["$f"]="$(printf '%s' "$title" | tr -s '[:space:]' ' ' | sed -e 's/^ //' -e 's/ $//')"
+    year="$(printf '%s' "$year" | tr -cd '0-9')"
+    year="${year:0:4}"
+    if [ -n "$year" ] && ! [[ "$year" =~ ^(18|19|20|21)[0-9]{2}$ ]]; then
+      warn "titles.tsv: '$year' is not a 4-digit year (row: $rel) — ignoring the year"
+      year=""
+    fi
+    T_YEAR["$f"]="$year"
+  done <"$TITLES_FILE"
+}
+
+# guess title/year for every file that has no row in titles.tsv (new files,
+# or rows that were deleted/mistyped while editing).  Returns 0 if any.
+fill_missing_titles() {
+  local f added=1
+  for f in "${FILES[@]}"; do
+    if [ -z "${T_TITLE[$f]+x}" ]; then
+      parse_name "$f"
+      T_TITLE["$f"]="$PARSED_TITLE"
+      T_YEAR["$f"]="$PARSED_YEAR"
+      added=0
+    fi
+  done
+  return "$added"
+}
+
+write_titles() {
+  # columns are padded to align nicely in editors; tabs stay the separators
+  local f i wfile=4 wtitle=5
+  local -a rels=() titles=() years=()
+  for f in "${FILES[@]}"; do
+    rels+=("${f#"$DIR_PREFIX"}")
+    titles+=("${T_TITLE[$f]}")
+    years+=("${T_YEAR[$f]}")
+  done
+  for i in "${!rels[@]}"; do
+    [ "${#rels[i]}"   -gt "$wfile"  ] && wfile="${#rels[i]}"
+    [ "${#titles[i]}" -gt "$wtitle" ] && wtitle="${#titles[i]}"
+  done
+  {
+    printf '# poster-embed parsed names — edit the title/year columns if wrong, then re-run.\n'
+    printf '# tabs are the separators; the space padding is just cosmetic.\n'
+    printf '# format: <file><TAB><search title><TAB><year>   (year may be empty)\n'
+    printf '#\n'
+    printf '# %-*s\t%-*s\t%s\n' "$wfile" "FILE" "$wtitle" "TITLE" "YEAR"
+    for i in "${!rels[@]}"; do
+      printf '%-*s\t%-*s\t%s\n' "$wfile" "${rels[i]}" "$wtitle" "${titles[i]}" "${years[i]}"
+    done
+  } >"$TITLES_FILE"
+}
+
+print_titles_table() {
+  {
+    printf 'FILE\tTITLE\tYEAR\n'
+    local f
+    for f in "${FILES[@]}"; do
+      printf '%s\t%s\t%s\n' "${f#"$DIR_PREFIX"}" "${T_TITLE[$f]}" "${T_YEAR[$f]}"
+    done
+  } | { column -t -s $'\t' 2>/dev/null || cat; }
+}
+
+load_titles
+titles_changed=0
+[ -f "$TITLES_FILE" ] || titles_changed=1
+fill_missing_titles && titles_changed=1
+write_titles
+
+if [ "$PRINT_NAMES" -eq 1 ]; then
+  print_titles_table
+  exit 0
+fi
+
+if [ "$titles_changed" -eq 1 ] && interactive; then
+  say "guessed these names — fix $TITLES_FILE if any are wrong:"
+  print_titles_table
+  ask "Press Enter when done (or at once to accept)" >/dev/null
+  load_titles
+  if fill_missing_titles; then
+    warn "some rows were missing from $TITLES_FILE after editing — re-guessed them"
+  fi
+  write_titles
+fi
+
+# --- search & download ------------------------------------------------------
+say ""
+say "phase 1/3 — finding posters  (providers: ${PROVIDER_LIST[*]:-none})"
+for f in "${FILES[@]}"; do
+  title="${T_TITLE[$f]}"
+  year="${T_YEAR[$f]}"
+  base="$(basename -- "$f")"
+  stem="$(poster_stem "$title" "$year")"
+
+  if [ -n "$(first_existing_poster "$stem")" ]; then
+    say "$base: poster already in $POSTER_DIR — keeping it"
+    continue
+  fi
+  if [ -z "$title" ]; then
+    warn "$base: no title could be guessed — add a line to $TITLES_FILE (or drop a '$stem.*' into $POSTER_DIR)"
+    continue
+  fi
+
+  say "searching: $title${year:+ ($year)}   ← $base"
+  FOUND_URL=""
+  for p in "${PROVIDER_LIST[@]}"; do
+    "search_$p" "$title" "$year" || true
+    [ ${#CANDS[@]} -gt 0 ] && { choose_candidate "$p" "$title"; break; }
+  done
+  if [ -z "$FOUND_URL" ] && interactive; then
+    u="$(ask "  nothing found — paste a poster URL or local file path (Enter = skip '$base'")"
+    if [ -n "$u" ] && ! looks_like_url_or_file "$u"; then
+      warn "  '$u' is neither a URL nor an existing file — ignoring it"
+      u=""
+    fi
+    [ -n "$u" ] && FOUND_URL="$u"
+  fi
+  if [ -z "$FOUND_URL" ]; then
+    warn "$base: no poster found"
+    continue
+  fi
+  poster="$(acquire_poster "$FOUND_URL" "$stem")" \
+    || { warn "$base: poster download failed"; continue; }
+  ok "$base ← $(basename -- "$poster")"
+done
+
+# --- review ------------------------------------------------------------------
+say ""
+say "phase 2/3 — review"
+say "posters are in: $POSTER_DIR"
+if interactive; then
+  say "review them in another pane/terminal — DELETE any mismatches,"
+  say "or drop in your own (must be named \"<Title> (<Year>).jpg\")"
+  ask "Press Enter when you've reviewed them" >/dev/null
+fi
+
+# --- embed --------------------------------------------------------------------
+say ""
+say "phase 3/3 — embedding covers"
+n_ok=0; n_skip=0; n_fail=0; n_none=0
+declare -a MISSING=() CLEANUP=()
+for f in "${FILES[@]}"; do
+  title="${T_TITLE[$f]}"
+  year="${T_YEAR[$f]}"
+  base="$(basename -- "$f")"
+  stem="$(poster_stem "$title" "$year")"
+  poster="$(first_existing_poster "$stem")"
+
+  if [ -z "$poster" ] && interactive; then
+    say "$base: no poster (was deleted or never found)"
+    u="$(ask "  paste a URL/path now, or drop a file as '$stem.jpg' (Enter = skip)")"
+    if [ -n "$u" ] && ! looks_like_url_or_file "$u"; then
+      warn "  '$u' is neither a URL nor an existing file — ignoring it"
+      u=""
+    fi
+    [ -n "$u" ] && poster="$(acquire_poster "$u" "$stem")"
+  fi
+  if [ -z "$poster" ]; then
+    warn "$base: skipped — no poster"
+    n_none=$((n_none + 1))
+    MISSING+=("$base")
+    continue
+  fi
+
+  rc=0
+  case "$(lc "${f##*.}")" in
+    mkv)      embed_mkv "$f" "$poster" || rc=$? ;;
+    mp4|m4v)  embed_mp4_flow "$f" "$poster" || rc=$? ;;
+    *)        warn "$base: no embedder for .${f##*.} files"; rc=3 ;;
+  esac
+  case "$rc" in
+    0) ok "$base ← $(basename -- "$poster")"; n_ok=$((n_ok + 1)); CLEANUP+=("$poster") ;;
+    2) say "$base: already has a poster-embed cover — skipped (--force to replace)"; n_skip=$((n_skip + 1)) ;;
+    3) warn "$base: skipped (mp4 remux declined or unavailable)"; n_skip=$((n_skip + 1)) ;;
+    4) warn "$base: kept its existing cover"; n_skip=$((n_skip + 1)) ;;
+    *) err "$base: embedding failed"; n_fail=$((n_fail + 1)) ;;
+  esac
+done
+
+if [ "$CLEAN" -eq 1 ] && [ ${#CLEANUP[@]} -gt 0 ]; then
+  rm -f -- "${CLEANUP[@]}" && say "removed ${#CLEANUP[@]} embedded poster file(s)"
+fi
+
+say ""
+say "done: $n_ok embedded · $n_skip skipped · $n_fail failed · $n_none without poster"
+if [ ${#MISSING[@]} -gt 0 ]; then
+  say "still without a poster:"
+  printf '   - %s\n' "${MISSING[@]}"
+fi
+[ "$n_fail" -eq 0 ] || exit 1
+exit 0

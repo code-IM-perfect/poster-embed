@@ -1,0 +1,33 @@
+# Changelog
+
+All notable changes to this project are documented here.
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and the project uses [Semantic Versioning](https://semver.org/).
+
+## [Unreleased]
+
+## [0.1.0] - 2026-11-20
+
+First public release.
+
+### Added
+- Guess "Title (Year)" from release-style filenames; guesses are written to
+  `posters/titles.tsv` for review and correction.
+- Poster search through TMDB (API key), IMDb and the iTunes Store (no key),
+  with interactive choice between candidates and manual URL / file fallback.
+- Cover embedding for MKV (in place with `mkvpropedit`) and MP4/M4V
+  (lossless ffmpeg remux that keeps the file's mtime, permissions, owner and
+  hard links).
+- Embedded covers are tagged "poster-embed Cover Image": tagged files are
+  skipped on re-runs, foreign covers are only replaced after a
+  `Y/n/yall` prompt (or with `-y` / `--force`).
+- `--reset-all` to strip every embedded image from the MKVs in a directory,
+  confirmed per file (`N/y/yall`).
+- TMDB key lookup: `-k`, `$TMDB_API_KEY`, or
+  `~/.config/poster-embed/api_key`; when none is found the key is asked for,
+  checked against TMDB and saved.
+- `--version`, man page, bash/zsh/fish completions, Makefile, Arch PKGBUILD
+  and Nix flake.
+
+[Unreleased]: https://github.com/code-IM-perfect/poster-embed/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/code-IM-perfect/poster-embed/releases/tag/v0.1.0

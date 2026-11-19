@@ -1,0 +1,3 @@
+# The search_* providers, rank_candidates/norm and the EXIT-trap cleanup are
+# called indirectly ("search_$p", trap), which shellcheck can't follow.
+disable=SC2329

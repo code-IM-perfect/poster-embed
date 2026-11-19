@@ -1,0 +1,240 @@
+.TH POSTER-EMBED 1 "2026-11-20" "poster-embed 0.1.0" "User Commands"
+.SH NAME
+poster-embed \- find movie posters and embed them as cover art in MKV and MP4 files
+.SH SYNOPSIS
+.B poster-embed
+.RI [ options ]
+.RI [ directory ]
+.br
+.B poster-embed \-\-reset-all
+.RI [ options ]
+.RI [ directory ]
+.SH DESCRIPTION
+.B poster-embed
+scans
+.I directory
+(default: the current directory) for video files, guesses each film's title
+and year from its file name, finds a poster for it and embeds that poster as
+cover art, so file managers, media servers and players show it as the
+thumbnail.
+.PP
+A run has three phases:
+.IP 1. 4
+.B Names.
+Titles and years are guessed from release-style file names
+(\(lqMovie.Name.2010.1080p.BluRay.x264.mkv\(rq \(-> \(lqMovie Name\(rq, 2010)
+and written to
+.IR posters/titles.tsv .
+On the first run poster-embed pauses so the guesses can be corrected in that
+file; corrections are kept for later runs.
+.IP 2. 4
+.B Posters.
+Each title is searched with TMDB (needs an API key, see
+.BR "TMDB API KEY" ),
+then IMDb, then the iTunes Store.
+When several results match, you pick one; when nothing matches, you can paste
+a poster URL or the path of a local image.
+Posters are saved in the poster directory as
+.RI \(lq Title " (" Year ).jpg\(rq.
+.IP 3. 4
+.B Review and embed.
+poster-embed pauses so wrong posters can be deleted or replaced by files of
+your own with the same name, then embeds what is left.
+.PP
+MKV files are changed in place with
+.BR mkvpropedit (1).
+MP4 and M4V files cannot be edited in place; they are remuxed with
+.BR ffmpeg (1)
+using stream copy (no re-encoding), which needs free space for one temporary
+copy of the file.
+The remuxed file keeps the original's modification time, permissions, owner
+and hard links.
+WebM files are always skipped: the WebM format does not allow attachments.
+.PP
+Every cover poster-embed embeds is tagged \(lqposter-embed Cover Image\(rq.
+Files that already carry such a cover are skipped.
+Files with cover art from anywhere else trigger a prompt
+.RB ( Y/n/yall );
+answering yes removes
+.I all
+images embedded in that file before the new cover is added.
+.SH OPTIONS
+.TP
+.BR \-e ", " \-\-exts " \fILIST\fR"
+Comma-separated video extensions to process.
+Default:
+.BR mkv,mp4,m4v .
+.TP
+.BR \-p ", " \-\-poster\-dir " \fIDIR\fR"
+Where posters and
+.I titles.tsv
+are kept.
+Default:
+.IR directory /posters.
+.TP
+.BR \-r ", " \-\-recursive
+Scan subdirectories too.
+.TP
+.BR \-k ", " \-\-tmdb\-key " \fIKEY\fR"
+TMDB v3 API key or v4 read access token.
+Overrides
+.B TMDB_API_KEY
+and the key file.
+.TP
+.BI \-\-provider " LIST"
+Comma-separated poster sources, tried in order:
+.BR tmdb ,
+.BR imdb ,
+.BR itunes .
+.B auto
+(the default) uses all three, minus TMDB when no key is available;
+.B none
+disables searching (only posters already in the poster directory are used).
+.TP
+.BR \-m ", " \-\-min\-size " \fIMB\fR"
+Ignore files smaller than
+.I MB
+megabytes.
+Default: 10;
+.B 0
+disables the limit.
+Files with \(lqsample\(rq in their name that are smaller than 200 MB are always
+ignored.
+.TP
+.BR \-f ", " \-\-force
+Replace embedded covers without asking, including covers poster-embed
+embedded itself.
+.TP
+.BR \-y ", " \-\-yes
+Non-interactive mode: never prompt.
+Titles that cannot be found are skipped, a search result is only accepted if
+its title matches, MP4 files are remuxed and foreign covers are replaced (the
+default answer of the prompt).
+.TP
+.B \-\-no\-ffmpeg
+Never remux MP4/M4V files; skip them instead.
+.TP
+.B \-\-clean
+Delete poster files after they have been embedded.
+.TP
+.B \-\-print\-names
+Only print the parsed titles and years, then exit.
+.TP
+.B \-\-reset\-all
+Remove every embedded image from every MKV file in
+.I directory
+(respecting
+.BR \-r ,
+.B \-e
+and
+.BR \-m ),
+then exit.
+Each file is confirmed separately
+.RB ( N/y/yall );
+with
+.B \-y
+all files are cleared without asking.
+.TP
+.BR \-V ", " \-\-version
+Print the version and exit.
+.TP
+.BR \-h ", " \-\-help
+Print a short help text and exit.
+.SH TMDB API KEY
+TMDB gives the most accurate matches but needs a free API key from
+.UR https://www.themoviedb.org/settings/api
+.UE .
+Both the \(lqAPI Key\(rq (v3) and the \(lqAPI Read Access Token\(rq (v4) work.
+The key is looked up in this order:
+.IP 1. 4
+the
+.B \-k
+option;
+.IP 2. 4
+the
+.B TMDB_API_KEY
+environment variable;
+.IP 3. 4
+the first non-empty, non-comment line of
+.IR $XDG_CONFIG_HOME/poster-embed/api_key
+(default
+.IR ~/.config/poster-embed/api_key ).
+.PP
+If no key is found and TMDB would be used, poster-embed asks for one, checks
+it with TMDB and saves it to that file with mode 600.
+Pressing Enter skips TMDB for that run.
+.SH NON-INTERACTIVE USE
+When there is no terminal to ask on (cron jobs, pipes) and
+.B \-y
+is not given, poster-embed never remuxes MP4 files and never replaces
+existing covers; those files are reported as skipped.
+.B \-\-reset\-all
+refuses to run without a terminal unless
+.B \-y
+is given.
+.SH FILES
+.TP
+.IR directory /posters/titles.tsv
+Guessed titles and years, one tab-separated line per video file.
+Edit the title or year column to correct a guess; delete a line to have it
+guessed again.
+.TP
+.IR directory /posters/
+Downloaded posters, named
+.RI \(lq Title " (" Year ). ext \(rq.
+.TP
+.I ~/.config/poster-embed/api_key
+The saved TMDB API key.
+.SH ENVIRONMENT
+.TP
+.B TMDB_API_KEY
+TMDB API key, used when
+.B \-k
+is not given.
+.TP
+.B XDG_CONFIG_HOME
+Base directory of the key file (default
+.IR ~/.config ).
+.SH EXIT STATUS
+.TP
+.B 0
+Success, including files that were skipped.
+.TP
+.B 1
+At least one file could not be embedded, or a fatal error occurred.
+.TP
+.B 130
+Interrupted.
+.SH EXAMPLES
+Embed posters for every film in the current directory:
+.PP
+.RS
+.B poster-embed
+.RE
+.PP
+Process a whole library, including subdirectories:
+.PP
+.RS
+.B poster-embed \-r ~/Movies
+.RE
+.PP
+Check how the file names are parsed, without searching:
+.PP
+.RS
+.B poster-embed \-\-print\-names ~/Movies
+.RE
+.PP
+Unattended run with IMDb and iTunes only:
+.PP
+.RS
+.B poster-embed \-\-provider imdb,itunes \-y ~/Movies
+.RE
+.SH SEE ALSO
+.BR mkvpropedit (1),
+.BR mkvmerge (1),
+.BR ffmpeg (1)
+.PP
+.UR https://github.com/code-IM-perfect/poster-embed
+.UE
+.SH AUTHOR
+Harshit Tomar.

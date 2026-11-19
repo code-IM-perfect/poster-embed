@@ -1,0 +1,26 @@
+# Maintainer: Harshit Tomar
+
+pkgname=poster-embed
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Find movie posters and embed them as cover art in MKV and MP4 files'
+arch=('any')
+url='https://github.com/code-IM-perfect/poster-embed'
+license=('MIT')
+depends=('bash' 'coreutils' 'curl' 'findutils' 'gawk' 'grep' 'jq' 'mkvtoolnix-cli' 'sed')
+optdepends=('ffmpeg: embed covers into MP4/M4V files'
+            'util-linux: aligned --print-names output (column)')
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+# after pushing the v$pkgver tag, run `updpkgsums` here to fill this in
+sha256sums=('SKIP')
+
+check() {
+  cd "$pkgname-$pkgver"
+  make test
+}
+
+package() {
+  cd "$pkgname-$pkgver"
+  make DESTDIR="$pkgdir" PREFIX=/usr install
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

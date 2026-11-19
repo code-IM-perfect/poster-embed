@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: shellcheck + tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: cachix/install-nix-action@v31
+      # the dev shell pins the same shellcheck/jq/... versions used locally
+      - name: make check
+        run: nix develop --command make check
+      - name: make test
+        run: nix develop --command make test
+
+  nix:
+    name: nix build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: cachix/install-nix-action@v31
+      - name: nix flake check
+        run: nix flake check -L
+      - name: nix build
+        run: |
+          nix build -L .#default
+          ./result/bin/poster-embed --version
+          ./result/bin/poster-embed --help >/dev/null
