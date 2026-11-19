@@ -11,8 +11,7 @@ depends=('bash' 'coreutils' 'curl' 'findutils' 'gawk' 'grep' 'jq' 'mkvtoolnix-cl
 optdepends=('ffmpeg: embed covers into MP4/M4V files'
             'util-linux: aligned --print-names output (column)')
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-# after pushing the v$pkgver tag, run `updpkgsums` here to fill this in
-sha256sums=('SKIP')
+sha256sums=('1e0d6231f46d5e6ffa55d3d5f146f1efd0fef0326016d617fdf806ebd2181210')
 
 check() {
   cd "$pkgname-$pkgver"
