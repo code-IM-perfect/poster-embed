@@ -69,7 +69,7 @@
 set -u
 
 # ----------------------------------------------------------------- constants
-VERSION="0.1.0"
+VERSION="0.2.0"
 UA="poster-embed/$VERSION (+https://github.com/code-IM-perfect/poster-embed)"
 TMDB_SEARCH_URL="https://api.themoviedb.org/3/search/movie"
 TMDB_AUTH_URL="https://api.themoviedb.org/3/authentication"
