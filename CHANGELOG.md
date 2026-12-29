@@ -6,6 +6,8 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-29
+
 ### Fixed
 - The name review was skipped when the rows were already in `titles.tsv`
   from an earlier run (one that was interrupted, run with `-y` or with
@@ -49,6 +51,7 @@ First public release.
 - `--version`, man page, bash/zsh/fish completions, Makefile, Arch PKGBUILD
   and Nix flake.
 
-[Unreleased]: https://github.com/code-IM-perfect/poster-embed/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/code-IM-perfect/poster-embed/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/code-IM-perfect/poster-embed/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/code-IM-perfect/poster-embed/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/code-IM-perfect/poster-embed/releases/tag/v0.1.0
