@@ -6,6 +6,16 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+- Files that already carry a poster-embed cover are found before anything
+  else and left out of the run: they are no longer added to `titles.tsv`,
+  shown for review or searched. `--force` still processes them. When every
+  file has one, poster-embed exits with "nothing to do".
+- An existing `titles.tsv` is no longer rewritten. Rows for new files are
+  appended; existing rows, comments and rows for files that are gone stay as
+  they are.
+- The name review only lists names guessed in the current run.
+
 ## [0.1.0] - 2026-11-20
 
 First public release.

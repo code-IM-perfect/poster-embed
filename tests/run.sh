@@ -82,6 +82,57 @@ rows="$(tsv_rows "$LIB/posters/titles.tsv")"
 check "edited row kept"   "Mad.Max.mp4|Mad Max Beyond|1985" "$(printf '%s\n' "$rows" | grep -F 'Mad.Max.mp4|')"
 check "deleted row re-guessed" "Rocky.2.mp4|Rocky 2|" "$(printf '%s\n' "$rows" | grep -F 'Rocky.2.mp4|')"
 
+# an existing titles.tsv is only appended to: comments, hand-made rows and rows
+# for files that are gone all stay byte for byte
+APP="$TMP/append"; mkdir -p "$APP/posters"
+: >"$APP/Old.Film.1990.mp4"
+printf '# my notes\nOld.Film.1990.mp4\tOld Film Fixed\t1991\nGone.Film.mp4\tGone Film\t2001' \
+  >"$APP/posters/titles.tsv"   # (no trailing newline, as an editor might leave it)
+before="$(cat "$APP/posters/titles.tsv")"
+: >"$APP/New.Film.2020.1080p.mp4"
+"$PE" -m 0 --print-names "$APP" >/dev/null 2>&1
+after="$(cat "$APP/posters/titles.tsv")"
+check "existing titles.tsv kept as is" "$before" "${after:0:${#before}}"
+check "new file appended" "New.Film.2020.1080p.mp4|New Film|2020" "$(tsv_rows "$APP/posters/titles.tsv" | tail -n 1)"
+check "only the new row added" 3 "$(tsv_rows "$APP/posters/titles.tsv" | grep -c '|')"
+"$PE" -m 0 --print-names "$APP" >/dev/null 2>&1
+check "re-run adds nothing" "$after" "$(cat "$APP/posters/titles.tsv")"
+
+# --- files that already have a poster-embed cover ---------------------------------
+# fake mkvtoolnix: files named *Done* carry our cover, *Foreign* someone else's
+STUB="$TMP/bin"; mkdir -p "$STUB"
+cat >"$STUB/mkvmerge" <<'EOF'
+#!/usr/bin/env bash
+case "$2" in
+  *Done*)    echo '{"attachments":[{"id":1,"content_type":"image/jpeg","file_name":"cover.jpg","description":"poster-embed Cover Image"}]}' ;;
+  *Foreign*) echo '{"attachments":[{"id":1,"content_type":"image/jpeg","file_name":"cover.jpg","description":""}]}' ;;
+  *)         echo '{"attachments":[]}' ;;
+esac
+EOF
+printf '#!/bin/sh\nexit 0\n' >"$STUB/mkvpropedit"
+chmod +x "$STUB/mkvmerge" "$STUB/mkvpropedit"
+
+MKV="$TMP/mkv"; mkdir -p "$MKV"
+: >"$MKV/Done.Film.2001.mkv"; : >"$MKV/Foreign.Film.2002.mkv"; : >"$MKV/Plain.Film.2003.mkv"
+out="$(PATH="$STUB:$PATH" "$PE" -m 0 --print-names "$MKV" 2>&1)"
+rows="$(tsv_rows "$MKV/posters/titles.tsv")"
+check "embedded file left out of titles.tsv" "" "$(printf '%s\n' "$rows" | grep -F 'Done.Film')"
+check "other files in titles.tsv" 2 "$(printf '%s\n' "$rows" | grep -c '|')"
+check "embedded file not shown" "" "$(printf '%s\n' "$out" | grep -F 'Done.Film')"
+printf '%s\n' "$out" | grep -q '1 of them already have a poster-embed cover'
+check "skip count reported" 0 "$?"
+rm -rf "$MKV/posters"
+PATH="$STUB:$PATH" "$PE" -m 0 --force --print-names "$MKV" >/dev/null 2>&1
+check "--force keeps embedded files" 3 "$(tsv_rows "$MKV/posters/titles.tsv" | grep -c '|')"
+
+DONE="$TMP/done"; mkdir -p "$DONE"
+: >"$DONE/Done.One.mkv"; : >"$DONE/Done.Two.mkv"
+out="$(PATH="$STUB:$PATH" "$PE" -m 0 "$DONE" </dev/null 2>&1)"
+check "all embedded: exits 0" 0 "$?"
+printf '%s\n' "$out" | grep -q 'nothing to do'
+check "all embedded: nothing to do" 0 "$?"
+check "all embedded: no posters dir" no "$([ -e "$DONE/posters" ] && echo yes || echo no)"
+
 # --- CLI basics ------------------------------------------------------------------
 ver="$("$PE" --version)"
 check "--version" "poster-embed $(sed -n 's/^VERSION="\(.*\)"$/\1/p' "$PE")" "$ver"
