@@ -99,17 +99,19 @@ check "only the new row added" 3 "$(tsv_rows "$APP/posters/titles.tsv" | grep -c
 check "re-run adds nothing" "$after" "$(cat "$APP/posters/titles.tsv")"
 
 # --- files that already have a poster-embed cover ---------------------------------
-# fake mkvtoolnix: files named *Done* carry our cover, *Foreign* someone else's
+# fake mkvtoolnix: files named *Done* carry our cover, *Foreign* someone else's.
+# The stubs use bash's absolute path: build sandboxes (Nix) have no /usr/bin/env.
 STUB="$TMP/bin"; mkdir -p "$STUB"
-cat >"$STUB/mkvmerge" <<'EOF'
-#!/usr/bin/env bash
+BASH_BIN="$(command -v bash)"
+{ printf '#!%s\n' "$BASH_BIN"; cat <<'EOF'
 case "$2" in
   *Done*)    echo '{"attachments":[{"id":1,"content_type":"image/jpeg","file_name":"cover.jpg","description":"poster-embed Cover Image"}]}' ;;
   *Foreign*) echo '{"attachments":[{"id":1,"content_type":"image/jpeg","file_name":"cover.jpg","description":""}]}' ;;
   *)         echo '{"attachments":[]}' ;;
 esac
 EOF
-printf '#!/bin/sh\nexit 0\n' >"$STUB/mkvpropedit"
+} >"$STUB/mkvmerge"
+printf '#!%s\nexit 0\n' "$BASH_BIN" >"$STUB/mkvpropedit"
 chmod +x "$STUB/mkvmerge" "$STUB/mkvpropedit"
 
 MKV="$TMP/mkv"; mkdir -p "$MKV"
