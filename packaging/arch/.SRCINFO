@@ -17,6 +17,6 @@ pkgbase = poster-embed
 	optdepends = ffmpeg: embed covers into MP4/M4V files
 	optdepends = util-linux: aligned --print-names output (column)
 	source = poster-embed-0.2.0.tar.gz::https://github.com/code-IM-perfect/poster-embed/archive/refs/tags/v0.2.0.tar.gz
-	sha256sums = SKIP
+	sha256sums = 9ac1d515a0d9d639795cf08eecdcfd1b51d05808f3976f7474e9819541d49205
 
 pkgname = poster-embed
