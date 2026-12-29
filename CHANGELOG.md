@@ -6,6 +6,14 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- The name review was skipped when the rows were already in `titles.tsv`
+  from an earlier run (one that was interrupted, run with `-y` or with
+  `--print-names`). The review now lists every file that is about to be
+  searched for, with rows added in this run marked `new`.
+- The test suite failed in the Nix build sandbox (`nix build` and
+  `nix run` of v0.2.0), which has no `/usr/bin/env` for the test stubs.
+
 ## [0.2.0] - 2026-12-29
 
 ### Changed

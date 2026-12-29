@@ -186,9 +186,9 @@ keeps them in). Then:
 1. **Names.** Titles and years are guessed from the file names and written to
    `posters/titles.tsv`. poster-embed pauses so you can correct them; just
    edit the title or year column. If `titles.tsv` already exists, only new
-   files are guessed and appended to it, and only those are shown for review;
-   your existing rows and edits are never rewritten. Delete a line to have it
-   guessed again.
+   files are guessed and appended to it; your existing rows and edits are
+   never rewritten. The pause lists every file still to be done, with the
+   newly added ones marked `new`. Delete a line to have it guessed again.
 2. **Posters.** Each title is searched (TMDB → IMDb → iTunes). Posters are
    saved as `posters/<Title> (<Year>).jpg`.
 3. **Review and embed.** poster-embed pauses again: delete wrong posters, or
