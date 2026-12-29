@@ -3,9 +3,11 @@
 # poster-embed — find movie posters and embed them as cover art in video files.
 #
 # How it works:
-#   1. Scans a directory for video files and guesses "Title (Year)" from each
-#      filename.  Guesses are written to <dir>/posters/titles.tsv — fix wrong
-#      ones there (poster-embed pauses so you can).
+#   1. Scans a directory for video files, sets aside the ones that already
+#      carry a poster-embed cover, and guesses "Title (Year)" for the rest from
+#      each filename.  Guesses are written to <dir>/posters/titles.tsv — fix
+#      wrong ones there (poster-embed pauses so you can).  An existing
+#      titles.tsv is kept: only files without a row are added at the end.
 #   2. Searches for a poster, in order:
 #        TMDB          (best matching; needs an API key, see below)
 #        IMDb suggest  (no key needed)
@@ -18,8 +20,7 @@
 #   4. Embeds the survivors as cover art (tagged "poster-embed Cover Image"):
 #        .mkv       : mkvpropedit --add-attachment     (in place, no remux)
 #        .mp4/.m4v  : ffmpeg remux (lossless stream copy + attached_pic)
-#      Files that already carry a poster-embed cover are skipped.  Files with
-#      a cover from elsewhere ask before replacing it  (Y/n/yall).
+#      Files with a cover from elsewhere ask before replacing it  (Y/n/yall).
 #      .webm files are skipped: WebM does not allow attachments.
 #
 # Usage: poster-embed [options] [directory]          (default directory: .)
@@ -719,6 +720,28 @@ embed_mp4_flow() {  # FILE POSTER
   embed_mp4 "$1" "$2"
 }
 
+# FILE → 0 if it already carries a poster-embed cover.  Read-only; anything
+# that can't be checked (unreadable file, no ffprobe for MP4s) counts as "no".
+has_our_cover() {
+  local list adesc idx
+  case "$(lc "${1##*.}")" in
+    mkv)
+      list="$(mkv_images "$1")" || return 1
+      while IFS=$'\x1f' read -r _ adesc _; do
+        [ "$adesc" = "$COVER_DESC" ] && return 0
+      done <<<"$list"
+      ;;
+    mp4|m4v)
+      { have ffprobe && have ffmpeg; } || return 1
+      while IFS= read -r idx; do
+        [ -n "$idx" ] && mp4_cover_is_ours "$1" "$idx" && return 0
+      done < <(ffprobe -v error -show_streams -of json "$1" 2>/dev/null \
+               | jq -r '.streams[]? | select(.disposition.attached_pic == 1) | .index' 2>/dev/null)
+      ;;
+  esac
+  return 1
+}
+
 # --------------------------------------------------------------- reset-all
 # Remove every embedded image from every MKV in FILES, asking per file.
 reset_all() {
@@ -959,8 +982,28 @@ if [ "$have_mp4" -eq 1 ] && [ "$USE_FFMPEG" -eq 1 ] && { ! have ffmpeg || ! have
   warn "ffmpeg/ffprobe missing — .mp4/.m4v files will be skipped"
 fi
 
-mkdir -p -- "$POSTER_DIR" || die "cannot create poster dir: $POSTER_DIR"
 say "found ${#FILES[@]} video file(s) in $DIR"
+
+# --- files that already carry a poster-embed cover --------------------------
+# They are done: leave them out of everything below (titles.tsv, the name
+# review, searching, embedding).  --force keeps them in so it can replace them.
+if [ "$FORCE" -eq 0 ]; then
+  declare -a _todo=()
+  n_done=0
+  for f in "${FILES[@]}"; do
+    if has_our_cover "$f"; then n_done=$((n_done + 1)); else _todo+=("$f"); fi
+  done
+  FILES=("${_todo[@]}")
+  if [ "$n_done" -gt 0 ]; then
+    say "$n_done of them already have a poster-embed cover — skipping those (--force to redo them)"
+  fi
+  if [ ${#FILES[@]} -eq 0 ]; then
+    say "nothing to do"
+    exit 0
+  fi
+fi
+
+mkdir -p -- "$POSTER_DIR" || die "cannot create poster dir: $POSTER_DIR"
 
 # --- parsed names / titles.tsv ---------------------------------------------
 declare -A T_TITLE=() T_YEAR=()
@@ -985,76 +1028,100 @@ load_titles() {
   done <"$TITLES_FILE"
 }
 
+declare -a NEW_ROWS=()   # files whose title was guessed in this run
+
 # guess title/year for every file that has no row in titles.tsv (new files,
-# or rows that were deleted/mistyped while editing).  Returns 0 if any.
+# or rows that were deleted/mistyped while editing) and list them in
+# NEW_ROWS.  Returns 0 if there were any.
 fill_missing_titles() {
-  local f added=1
+  local f
+  NEW_ROWS=()
   for f in "${FILES[@]}"; do
     if [ -z "${T_TITLE[$f]+x}" ]; then
       parse_name "$f"
       T_TITLE["$f"]="$PARSED_TITLE"
       T_YEAR["$f"]="$PARSED_YEAR"
-      added=0
+      NEW_ROWS+=("$f")
     fi
   done
-  return "$added"
+  [ ${#NEW_ROWS[@]} -gt 0 ]
 }
 
-write_titles() {
+# save_titles FILE... — add rows for these files to titles.tsv.  A new
+# titles.tsv gets a header; an existing one is only appended to, so rows
+# and edits already in it (including rows for files not in this run) stay
+# exactly as they are.
+save_titles() {
+  [ $# -gt 0 ] || return 0
   # columns are padded to align nicely in editors; tabs stay the separators
-  local f i wfile=4 wtitle=5
-  local -a rels=() titles=() years=()
-  for f in "${FILES[@]}"; do
-    rels+=("${f#"$DIR_PREFIX"}")
-    titles+=("${T_TITLE[$f]}")
-    years+=("${T_YEAR[$f]}")
-  done
-  for i in "${!rels[@]}"; do
-    [ "${#rels[i]}"   -gt "$wfile"  ] && wfile="${#rels[i]}"
-    [ "${#titles[i]}" -gt "$wtitle" ] && wtitle="${#titles[i]}"
+  local f rel wfile=4 wtitle=5 w1 w2 exists=0 sep=""
+  if [ -f "$TITLES_FILE" ]; then
+    exists=1
+    # the last line has no newline (hand-edited): end it before appending
+    [ -s "$TITLES_FILE" ] && [ -n "$(tail -c 1 -- "$TITLES_FILE")" ] && sep=$'\n'
+    # line the new rows up with the ones already there
+    read -r w1 w2 < <(awk -F'\t' '!/^#/ && NF >= 2 {
+        if (length($1) > a) a = length($1); if (length($2) > b) b = length($2) }
+      END { print a + 0, b + 0 }' "$TITLES_FILE")
+    [ "${w1:-0}" -gt "$wfile" ]  && wfile="$w1"
+    [ "${w2:-0}" -gt "$wtitle" ] && wtitle="$w2"
+  fi
+  for f; do
+    rel="${f#"$DIR_PREFIX"}"
+    [ "${#rel}" -gt "$wfile" ] && wfile="${#rel}"
+    [ "${#T_TITLE[$f]}" -gt "$wtitle" ] && wtitle="${#T_TITLE[$f]}"
   done
   {
-    printf '# poster-embed parsed names — edit the title/year columns if wrong, then re-run.\n'
-    printf '# tabs are the separators; the space padding is just cosmetic.\n'
-    printf '# format: <file><TAB><search title><TAB><year>   (year may be empty)\n'
-    printf '#\n'
-    printf '# %-*s\t%-*s\t%s\n' "$wfile" "FILE" "$wtitle" "TITLE" "YEAR"
-    for i in "${!rels[@]}"; do
-      printf '%-*s\t%-*s\t%s\n' "$wfile" "${rels[i]}" "$wtitle" "${titles[i]}" "${years[i]}"
+    if [ "$exists" -eq 0 ]; then
+      printf '# poster-embed parsed names — edit the title/year columns if wrong, then re-run.\n'
+      printf '# tabs are the separators; the space padding is just cosmetic.\n'
+      printf '# format: <file><TAB><search title><TAB><year>   (year may be empty)\n'
+      printf '# new files are appended at the end; existing rows are never rewritten.\n'
+      printf '#\n'
+      printf '# %-*s\t%-*s\t%s\n' "$wfile" "FILE" "$wtitle" "TITLE" "YEAR"
+    else
+      printf '%s' "$sep"
+    fi
+    for f; do
+      printf '%-*s\t%-*s\t%s\n' "$wfile" "${f#"$DIR_PREFIX"}" "$wtitle" "${T_TITLE[$f]}" "${T_YEAR[$f]}"
     done
-  } >"$TITLES_FILE"
+  } >>"$TITLES_FILE" || die "cannot write $TITLES_FILE"
 }
 
-print_titles_table() {
+print_titles_table() {  # FILE...
   {
     printf 'FILE\tTITLE\tYEAR\n'
     local f
-    for f in "${FILES[@]}"; do
+    for f; do
       printf '%s\t%s\t%s\n' "${f#"$DIR_PREFIX"}" "${T_TITLE[$f]}" "${T_YEAR[$f]}"
     done
   } | { column -t -s $'\t' 2>/dev/null || cat; }
 }
 
+_had_titles=0
+[ -f "$TITLES_FILE" ] && _had_titles=1
 load_titles
-titles_changed=0
-[ -f "$TITLES_FILE" ] || titles_changed=1
-fill_missing_titles && titles_changed=1
-write_titles
+if fill_missing_titles; then
+  save_titles "${NEW_ROWS[@]}"
+  [ "$_had_titles" -eq 1 ] && say "added ${#NEW_ROWS[@]} new file(s) to $TITLES_FILE"
+fi
 
 if [ "$PRINT_NAMES" -eq 1 ]; then
-  print_titles_table
+  print_titles_table "${FILES[@]}"
   exit 0
 fi
 
-if [ "$titles_changed" -eq 1 ] && interactive; then
-  say "guessed these names — fix $TITLES_FILE if any are wrong:"
-  print_titles_table
+# only the names guessed just now are shown for review; rows that were
+# already in titles.tsv were reviewed on an earlier run
+if [ ${#NEW_ROWS[@]} -gt 0 ] && interactive; then
+  say "guessed these names — fix them in $TITLES_FILE if any are wrong:"
+  print_titles_table "${NEW_ROWS[@]}"
   ask "Press Enter when done (or at once to accept)" >/dev/null
   load_titles
   if fill_missing_titles; then
     warn "some rows were missing from $TITLES_FILE after editing — re-guessed them"
+    save_titles "${NEW_ROWS[@]}"
   fi
-  write_titles
 fi
 
 # --- search & download ------------------------------------------------------

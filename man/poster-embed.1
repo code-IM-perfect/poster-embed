@@ -18,15 +18,25 @@ and year from its file name, finds a poster for it and embeds that poster as
 cover art, so file managers, media servers and players show it as the
 thumbnail.
 .PP
-A run has three phases:
+First, files that already carry a poster-embed cover are set aside: they
+are not added to
+.IR posters/titles.tsv ,
+not searched and not shown
+.RB ( \-\-force
+keeps them in).
+If every file has one, poster-embed has nothing to do and exits.
+.PP
+Then a run has three phases:
 .IP 1. 4
 .B Names.
 Titles and years are guessed from release-style file names
 (\(lqMovie.Name.2010.1080p.BluRay.x264.mkv\(rq \(-> \(lqMovie Name\(rq, 2010)
 and written to
 .IR posters/titles.tsv .
-On the first run poster-embed pauses so the guesses can be corrected in that
-file; corrections are kept for later runs.
+If that file already exists, only files without a row are guessed, and their
+rows are appended; existing rows are never rewritten.
+poster-embed pauses so the new guesses can be corrected in that file; only
+the newly guessed names are shown.
 .IP 2. 4
 .B Posters.
 Each title is searched with TMDB (needs an API key, see
@@ -104,6 +114,8 @@ ignored.
 .BR \-f ", " \-\-force
 Replace embedded covers without asking, including covers poster-embed
 embedded itself.
+Files with a poster-embed cover are then processed like all others instead
+of being set aside.
 .TP
 .BR \-y ", " \-\-yes
 Non-interactive mode: never prompt.
@@ -178,6 +190,8 @@ is given.
 Guessed titles and years, one tab-separated line per video file.
 Edit the title or year column to correct a guess; delete a line to have it
 guessed again.
+New files are appended at the end; existing lines, comments included, are
+left as they are, even for files that are gone.
 .TP
 .IR directory /posters/
 Downloaded posters, named

@@ -36,9 +36,10 @@ $ poster-embed ~/Movies
 - **Lossless.** MKVs are edited in place with `mkvpropedit`; MP4/M4V files are
   remuxed with stream copy, keeping the original modification time,
   permissions, owner and hard links.
-- **Safe to re-run.** Covers it embedded are tagged, so tagged files are
-  skipped. Files with cover art from elsewhere are only touched after you
-  confirm (`Y/n/yall`).
+- **Safe to re-run.** Covers it embedded are tagged, and tagged files are set
+  aside before anything else happens: they never show up in `titles.tsv` or
+  in the review. Files with cover art from elsewhere are only touched after
+  you confirm (`Y/n/yall`).
 - **Clean-up mode.** `--reset-all` strips every embedded image from the MKVs
   in a directory, confirming each file (`N/y/yall`).
 
@@ -179,9 +180,14 @@ poster-embed --reset-all ~/Movies             # remove embedded images
 
 ### How a run works
 
+Files that already have a poster-embed cover are left out first (`--force`
+keeps them in). Then:
+
 1. **Names.** Titles and years are guessed from the file names and written to
-   `posters/titles.tsv`. On the first run poster-embed pauses so you can
-   correct them; just edit the title or year column. Delete a line to have it
+   `posters/titles.tsv`. poster-embed pauses so you can correct them; just
+   edit the title or year column. If `titles.tsv` already exists, only new
+   files are guessed and appended to it, and only those are shown for review;
+   your existing rows and edits are never rewritten. Delete a line to have it
    guessed again.
 2. **Posters.** Each title is searched (TMDB → IMDb → iTunes). Posters are
    saved as `posters/<Title> (<Year>).jpg`.
@@ -196,7 +202,7 @@ Posters already in the poster directory are reused, so re-running is cheap.
 | The file has… | poster-embed… |
 | --- | --- |
 | no embedded images | embeds the poster |
-| a cover poster-embed embedded | skips the file (`--force` replaces it) |
+| a cover poster-embed embedded | leaves the file out of the whole run (`--force` replaces it) |
 | other cover art | asks `Y/n/yall`; *yes* removes **all** embedded images, then embeds the poster |
 
 ### Unattended use (`-y`, cron)
