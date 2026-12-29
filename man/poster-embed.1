@@ -35,8 +35,9 @@ and written to
 .IR posters/titles.tsv .
 If that file already exists, only files without a row are guessed, and their
 rows are appended; existing rows are never rewritten.
-poster-embed pauses so the new guesses can be corrected in that file; only
-the newly guessed names are shown.
+poster-embed pauses so the names can be corrected in that file.
+It lists the name of every file it is about to search for (all files without
+a poster-embed cover), and marks the rows it just added as \(lqnew\(rq.
 .IP 2. 4
 .B Posters.
 Each title is searched with TMDB (needs an API key, see

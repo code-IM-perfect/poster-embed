@@ -1088,12 +1088,16 @@ save_titles() {
   } >>"$TITLES_FILE" || die "cannot write $TITLES_FILE"
 }
 
+declare -A IS_NEW=()   # rows added to titles.tsv in this run (marked "new")
+
 print_titles_table() {  # FILE...
   {
     printf 'FILE\tTITLE\tYEAR\n'
     local f
     for f; do
-      printf '%s\t%s\t%s\n' "${f#"$DIR_PREFIX"}" "${T_TITLE[$f]}" "${T_YEAR[$f]}"
+      # "-" for a missing year: column(1) would merge an empty cell away
+      printf '%s\t%s\t%s%s\n' "${f#"$DIR_PREFIX"}" "${T_TITLE[$f]}" "${T_YEAR[$f]:--}" \
+        "${IS_NEW[$f]:+$'\t'new}"
     done
   } | { column -t -s $'\t' 2>/dev/null || cat; }
 }
@@ -1104,6 +1108,7 @@ load_titles
 if fill_missing_titles; then
   save_titles "${NEW_ROWS[@]}"
   [ "$_had_titles" -eq 1 ] && say "added ${#NEW_ROWS[@]} new file(s) to $TITLES_FILE"
+  for f in "${NEW_ROWS[@]}"; do IS_NEW["$f"]=1; done
 fi
 
 if [ "$PRINT_NAMES" -eq 1 ]; then
@@ -1111,11 +1116,16 @@ if [ "$PRINT_NAMES" -eq 1 ]; then
   exit 0
 fi
 
-# only the names guessed just now are shown for review; rows that were
-# already in titles.tsv were reviewed on an earlier run
-if [ ${#NEW_ROWS[@]} -gt 0 ] && interactive; then
-  say "guessed these names — fix them in $TITLES_FILE if any are wrong:"
-  print_titles_table "${NEW_ROWS[@]}"
+# Review every name this run will search for: that is every file without a
+# poster-embed cover (those were set aside above), whether its row is new or
+# from an earlier run that was interrupted, run with -y or --print-names.
+if interactive; then
+  if [ ${#NEW_ROWS[@]} -gt 0 ]; then
+    say "names to search for (${#NEW_ROWS[@]} new) — fix them in $TITLES_FILE if any are wrong:"
+  else
+    say "names to search for — fix them in $TITLES_FILE if any are wrong:"
+  fi
+  print_titles_table "${FILES[@]}"
   ask "Press Enter when done (or at once to accept)" >/dev/null
   load_titles
   if fill_missing_titles; then
